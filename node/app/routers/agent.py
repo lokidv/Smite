@@ -40,7 +40,12 @@ class TunnelRemove(BaseModel):
         return _valid_tunnel_id(v)
 
 
+# Every tunnel route is also served under /t/: Iran's filter silently drops a
+# plain-HTTP request whose request line contains "tunnel", so a panel inside
+# Iran could never reach /tunnels/* on a node abroad (the request just timed
+# out). The panel calls /t/* first and falls back to /tunnels/* for old nodes.
 @router.post("/tunnels/apply")
+@router.post("/t/apply")
 async def apply_tunnel(data: TunnelApply, request: Request):
     """Apply tunnel configuration"""
     logger = logging.getLogger(__name__)
@@ -61,6 +66,7 @@ async def apply_tunnel(data: TunnelApply, request: Request):
 
 
 @router.post("/tunnels/remove")
+@router.post("/t/remove")
 async def remove_tunnel(data: TunnelRemove, request: Request):
     """Remove tunnel"""
     adapter_manager = request.app.state.adapter_manager
@@ -73,6 +79,7 @@ async def remove_tunnel(data: TunnelRemove, request: Request):
 
 
 @router.api_route("/tunnels/status", methods=["GET", "POST"])
+@router.api_route("/t/status", methods=["GET", "POST"])
 async def get_tunnel_status(request: Request, tunnel_id: str = ""):
     """Get tunnel status (now enriched with real connection_state, supports GET and POST)."""
     effective_id = tunnel_id
@@ -103,6 +110,7 @@ async def get_tunnel_status(request: Request, tunnel_id: str = ""):
         raise HTTPException(status_code=500, detail=str(e))
 
 @router.api_route("/tunnels/logs", methods=["GET", "POST"])
+@router.api_route("/t/logs", methods=["GET", "POST"])
 async def get_tunnel_logs(request: Request, tunnel_id: str = "", tail: int = 50):
     effective_id = tunnel_id
     if not effective_id:

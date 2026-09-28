@@ -13,6 +13,19 @@ def _node_auth_headers() -> Dict[str, str]:
     return {"X-Node-Token": token} if token else {}
 
 
+# Iran's filter silently drops a plain-HTTP request whose request line contains
+# "tunnel" (also "v2ray"), so a panel inside Iran could never apply, remove or
+# query tunnels on a node abroad: the request just timed out. Nodes serve the
+# same routes under /api/agent/t/ too; the old path stays as the fallback for
+# nodes that predate the alias (they answer the alias with 404).
+_AGENT_ALIASES = {
+    "/api/agent/tunnels/apply": "/api/agent/t/apply",
+    "/api/agent/tunnels/remove": "/api/agent/t/remove",
+    "/api/agent/tunnels/status": "/api/agent/t/status",
+    "/api/agent/tunnels/logs": "/api/agent/t/logs",
+}
+
+
 def _verify_tls():
     """TLS verification for panel->node calls. Default OFF (self-signed/FRP loopback);
     enable with NODE_TLS_VERIFY=1 once nodes present a trusted certificate (H10)."""
@@ -90,55 +103,66 @@ class NodeClient:
                 return {"status": "error", "message": f"Node {node_id} not found"}
             
             node_address, using_frp = await self._get_node_address(node)
-            url = f"{node_address.rstrip('/')}{endpoint}"
+            alias = _AGENT_ALIASES.get(endpoint)
+            if alias:
+                res = await self._post(node_id, f"{node_address.rstrip('/')}{alias}", data, req_timeout, using_frp)
+                if res is not None:
+                    return res
+            return await self._post(node_id, f"{node_address.rstrip('/')}{endpoint}", data, req_timeout, using_frp,
+                                    allow_404=True)
+
+    async def _post(self, node_id: str, url: str, data: Dict[str, Any], req_timeout, using_frp: bool,
+                    allow_404: bool = False) -> Optional[Dict[str, Any]]:
+        """POST with retries. Returns None for a 404 when allow_404 is False (alias fallback)."""
+        comm_type = "FRP" if using_frp else "HTTP"
+        logger.debug(f"[{comm_type}] Sending request to node {node_id}: {url}")
+
+        try:
+            # Retry logic for connections to stabilize
+            max_retries = 5 if using_frp else 3
+            last_error = None
             
-            comm_type = "FRP" if using_frp else "HTTP"
-            logger.debug(f"[{comm_type}] Sending request to node {node_id}: {endpoint}")
-            
-            try:
-                # Retry logic for connections to stabilize
-                max_retries = 5 if using_frp else 3
-                last_error = None
-                
-                for attempt in range(max_retries):
-                    try:
-                        # For FRP, use a new connection each time to avoid connection reuse issues
-                        if using_frp and attempt > 0:
-                            await asyncio.sleep(2.0)  # Longer delay for FRP retries
-                            logger.info(f"[FRP] Retry {attempt + 1}/{max_retries} for node {node_id} via FRP tunnel")
-                        
-                        async with httpx.AsyncClient(
-                            timeout=req_timeout, 
-                            verify=_verify_tls(),
-                            limits=httpx.Limits(max_keepalive_connections=0 if using_frp else 5)  # Disable keep-alive for FRP
-                        ) as client:
-                            response = await client.post(url, json=data, headers=_node_auth_headers())
-                            response.raise_for_status()
-                            return response.json()
-                    except httpx.RequestError as e:
-                        last_error = e
-                        if attempt < max_retries - 1:
-                            if not using_frp:
-                                await asyncio.sleep(0.5)
-                            continue
-                        else:
-                            error_msg = f"Network error: {str(e)}"
-                            if using_frp:
-                                remote_port = url.split(":")[-1].split("/")[0] if ":" in url else "unknown"
-                                error_msg += f" (FRP tunnel connection failed after {max_retries} attempts. The panel may not be able to reach FRP server on 127.0.0.1:{remote_port}. Check if panel and FRP server are in the same network namespace, or check FRP server logs.)"
-                            return {"status": "error", "message": error_msg}
-                
-                # Should not reach here, but just in case
-                return {"status": "error", "message": f"Network error: {str(last_error)}"}
-            except httpx.HTTPStatusError as e:
+            for attempt in range(max_retries):
                 try:
-                    error_detail = e.response.json().get("detail", str(e))
-                except:
-                    error_detail = str(e)
-                return {"status": "error", "message": f"Node error (HTTP {e.response.status_code}): {error_detail}"}
-            except Exception as e:
-                return {"status": "error", "message": f"Error: {str(e)}"}
-    
+                    # For FRP, use a new connection each time to avoid connection reuse issues
+                    if using_frp and attempt > 0:
+                        await asyncio.sleep(2.0)  # Longer delay for FRP retries
+                        logger.info(f"[FRP] Retry {attempt + 1}/{max_retries} for node {node_id} via FRP tunnel")
+                    
+                    async with httpx.AsyncClient(
+                        timeout=req_timeout, 
+                        verify=_verify_tls(),
+                        limits=httpx.Limits(max_keepalive_connections=0 if using_frp else 5)  # Disable keep-alive for FRP
+                    ) as client:
+                        response = await client.post(url, json=data, headers=_node_auth_headers())
+                        response.raise_for_status()
+                        return response.json()
+                except httpx.RequestError as e:
+                    last_error = e
+                    if attempt < max_retries - 1:
+                        if not using_frp:
+                            await asyncio.sleep(0.5)
+                        continue
+                    else:
+                        error_msg = f"Network error: {str(e)}"
+                        if using_frp:
+                            remote_port = url.split(":")[-1].split("/")[0] if ":" in url else "unknown"
+                            error_msg += f" (FRP tunnel connection failed after {max_retries} attempts. The panel may not be able to reach FRP server on 127.0.0.1:{remote_port}. Check if panel and FRP server are in the same network namespace, or check FRP server logs.)"
+                        return {"status": "error", "message": error_msg}
+            
+            # Should not reach here, but just in case
+            return {"status": "error", "message": f"Network error: {str(last_error)}"}
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 404 and not allow_404:
+                return None
+            try:
+                error_detail = e.response.json().get("detail", str(e))
+            except:
+                error_detail = str(e)
+            return {"status": "error", "message": f"Node error (HTTP {e.response.status_code}): {error_detail}"}
+        except Exception as e:
+            return {"status": "error", "message": f"Error: {str(e)}"}
+
     async def get_tunnel_status(self, node_id: str, tunnel_id: str = "") -> Dict[str, Any]:
         """Get tunnel status from node"""
         async with AsyncSessionLocal() as session:

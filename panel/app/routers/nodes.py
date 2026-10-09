@@ -114,7 +114,9 @@ async def create_node(node: NodeCreate, db: AsyncSession = Depends(get_db)):
         # the iran control port. `manages_tunnels` lets the node distinguish an
         # updated panel (authoritative, prune) from an old one (skip pruning).
         try:
-            tres = await db.execute(select(Tunnel).where(Tunnel.status == "active"))
+            # "pending" too: a node restarting mid-creation must not prune the tunnel
+            # that is being applied to it.
+            tres = await db.execute(select(Tunnel).where(Tunnel.status.in_(["active", "pending"])))
             desired_ids = [
                 t.id for t in tres.scalars().all()
                 if existing.id in (t.iran_node_id, t.foreign_node_id, t.node_id)

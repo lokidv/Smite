@@ -55,6 +55,11 @@ DEFAULT_CONFIG = {
     "creation_grace_seconds": 120,  # leave brand-new tunnels alone
 }
 
+# A tunnel row is "pending" while it is being applied, but its processes are already
+# running on the nodes. Until it turns "active" the reconcile step must not call those
+# processes orphans. A row stuck in "pending" longer than this is not protected.
+PROVISIONING_PROTECT_SECONDS = 600
+
 
 class HealthMonitor:
     def __init__(self):
@@ -172,6 +177,15 @@ class HealthMonitor:
             tunnels = (await session.execute(
                 select(Tunnel).where(Tunnel.status == "active")
             )).scalars().all()
+            pending = (await session.execute(
+                select(Tunnel).where(Tunnel.status == "pending")
+            )).scalars().all()
+
+        # Tunnels still being provisioned count as wanted for the reconcile below
+        # (they are not health-checked or healed until they are active).
+        now_ts = datetime.utcnow().timestamp()
+        provisioning = [t for t in pending
+                        if t.created_at and now_ts - t.created_at.timestamp() < PROVISIONING_PROTECT_SECONDS]
 
         nodes_by_id = {n.id: n for n in nodes}
         tunnels_by_id = {t.id: t for t in tunnels}
@@ -204,7 +218,7 @@ class HealthMonitor:
                 if not h.get("reachable"):
                     continue
                 running = set(h.get("running") or [])
-                desired = self._desired_tids_for_node(n.id, tunnels)
+                desired = self._desired_tids_for_node(n.id, tunnels + provisioning)
                 orphans = running - desired
                 for tid in orphans:
                     # Ephemeral benchmark and test tunnels are managed exclusively by BenchmarkManager.

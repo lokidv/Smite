@@ -11,6 +11,12 @@
 #   sudo bash scripts/install-native.sh --yes
 #   (or SMITE_NONINTERACTIVE=1) - keeps the existing /opt/smite/.env untouched
 #   and uses PANEL_PORT from the environment (default 8000) on first install.
+#
+# Safe mode (a server that already runs other services, e.g. x-ui or a hand-built
+# tunnel):  SMITE_SAFE_INSTALL=1  (or --safe)
+#   - no sysctl / limits / BBR / kernel-module changes
+#   - a binary that already exists in /usr/local/bin and differs is left alone; the
+#     bundle's own copy is used from /opt/smite/bin instead (xray via XRAY_BINARY)
 
 set -e
 
@@ -23,11 +29,19 @@ progress() { echo -e "${GREEN}OK${NC} $1"; }
 warn() { echo -e "${YELLOW}!${NC} $1"; }
 
 NONINTERACTIVE="${SMITE_NONINTERACTIVE:-0}"
+SAFE_INSTALL="${SMITE_SAFE_INSTALL:-0}"
 for arg in "$@"; do
     case "$arg" in
         --yes|-y|--non-interactive) NONINTERACTIVE=1 ;;
+        --safe) SAFE_INSTALL=1 ;;
     esac
 done
+
+# apt's needrestart hook restarts every service whose libraries changed, all by
+# itself, when apt runs without a terminal. On a host that carries other
+# people's services (nginx, x-ui, hand-built tunnels) that is an outage caused
+# by installing a prerequisite, so switch it off for everything this script runs.
+export NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
 echo "=== Smite Panel Offline Native Installer (no Docker) ==="
 echo ""
@@ -127,9 +141,21 @@ fi
 
 # --- Tunnel binaries to /usr/local/bin ---
 if [ -d "$BUNDLE_DIR/bin" ]; then
+    OWN_XRAY=""
     for b in "$BUNDLE_DIR/bin/"*; do
         [ -f "$b" ] || continue
-        install -m 0755 "$b" "/usr/local/bin/$(basename "$b")"
+        name="$(basename "$b")"
+        dest="/usr/local/bin/$name"
+        if [ "$SAFE_INSTALL" = "1" ] && [ -e "$dest" ] && ! cmp -s "$b" "$dest"; then
+            # Somebody else's binary (x-ui, a hand-built tunnel...) already owns this
+            # name: leave it alone and run ours from our own directory.
+            warn "safe mode: $dest exists and differs - left untouched, using our own copy"
+            mkdir -p "$INSTALL_DIR/bin"
+            install -m 0755 "$b" "$INSTALL_DIR/bin/$name"
+            [ "$name" = "xray" ] && OWN_XRAY="$INSTALL_DIR/bin/xray"
+            continue
+        fi
+        install -m 0755 "$b" "$dest"
     done
     progress "Tunnel binaries installed to /usr/local/bin (gost, rathole, chisel, frpc, frps, backhaul, udp2raw, nfqws, rstund, rstunc, xray)"
 else
@@ -201,6 +227,9 @@ if [ ! -f "$INSTALL_DIR/panel/certs/ca.crt" ]; then
 fi
 
 # --- Network optimizations for stable tunnels ---
+if [ "$SAFE_INSTALL" = "1" ]; then
+    progress "Safe mode: sysctl, limits and BBR changes skipped"
+else
 echo ""
 echo "Applying network optimizations..."
 if [ -f "/etc/sysctl.conf" ]; then
@@ -258,6 +287,7 @@ if modprobe -n tcp_bbr 2>/dev/null; then
         sysctl -w net.core.default_qdisc=fq > /dev/null 2>&1 || true
         progress "BBR congestion control enabled"
     fi
+fi
 fi
 
 # --- CLI ---

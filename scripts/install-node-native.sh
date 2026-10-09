@@ -15,6 +15,12 @@
 #   - on a fresh install, configuration is taken from environment variables:
 #     PANEL_ADDRESS (required), PANEL_API_PORT, NODE_API_PORT, NODE_NAME,
 #     NODE_ROLE (iran|foreign), and the CA from PANEL_CA or PANEL_CA_FILE.
+#
+# Safe mode (a server that already runs other services, e.g. x-ui or a hand-built
+# tunnel):  SMITE_SAFE_INSTALL=1  (or --safe)
+#   - no sysctl / limits / BBR / kernel-module changes
+#   - a binary that already exists in /usr/local/bin and differs is left alone; the
+#     bundle's own copy is used from /opt/smite-node/bin instead (xray via XRAY_BINARY)
 
 set -e
 
@@ -28,12 +34,20 @@ warn() { echo -e "${YELLOW}!${NC} $1"; }
 
 NONINTERACTIVE="${SMITE_NONINTERACTIVE:-0}"
 CLEAN_TAKEOVER="${CLEAN_TAKEOVER:-0}"
+SAFE_INSTALL="${SMITE_SAFE_INSTALL:-0}"
 for arg in "$@"; do
     case "$arg" in
         --yes|-y|--non-interactive) NONINTERACTIVE=1 ;;
         --clean-takeover) CLEAN_TAKEOVER=1 ;;
+        --safe) SAFE_INSTALL=1 ;;
     esac
 done
+
+# apt's needrestart hook restarts every service whose libraries changed, all by
+# itself, when apt runs without a terminal. On a host that carries other
+# people's services (nginx, x-ui, hand-built tunnels) that is an outage caused
+# by installing a prerequisite, so switch it off for everything this script runs.
+export NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
 echo "=== Smite Node Offline Native Installer (no Docker) ==="
 echo ""
@@ -85,7 +99,10 @@ command -v iptables >/dev/null 2>&1 || need_pkgs="$need_pkgs iptables"
 command -v ip >/dev/null 2>&1 || need_pkgs="$need_pkgs iproute2"
 command -v pkill >/dev/null 2>&1 || need_pkgs="$need_pkgs procps"
 command -v modprobe >/dev/null 2>&1 || need_pkgs="$need_pkgs kmod"
-command -v gcc >/dev/null 2>&1 || need_pkgs="$need_pkgs gcc"
+# gcc is only needed to build smite-udp-relay when the bundle does not ship it prebuilt.
+if [ ! -x "$BUNDLE_DIR/bin/smite-udp-relay" ]; then
+    command -v gcc >/dev/null 2>&1 || need_pkgs="$need_pkgs gcc"
+fi
 if [ -n "$need_pkgs" ]; then
     warn "Missing prerequisites:$need_pkgs - attempting local install"
     if command -v apt-get >/dev/null 2>&1; then
@@ -288,9 +305,21 @@ progress "Application files installed to $INSTALL_DIR"
 
 # --- Tunnel binaries ---
 if [ -d "$BUNDLE_DIR/bin" ]; then
+    OWN_XRAY=""
     for b in "$BUNDLE_DIR/bin/"*; do
         [ -f "$b" ] || continue
-        install -m 0755 "$b" "/usr/local/bin/$(basename "$b")"
+        name="$(basename "$b")"
+        dest="/usr/local/bin/$name"
+        if [ "$SAFE_INSTALL" = "1" ] && [ -e "$dest" ] && ! cmp -s "$b" "$dest"; then
+            # Somebody else's binary (x-ui, a hand-built tunnel...) already owns this
+            # name: leave it alone and run ours from our own directory.
+            warn "safe mode: $dest exists and differs - left untouched, using our own copy"
+            mkdir -p "$INSTALL_DIR/bin"
+            install -m 0755 "$b" "$INSTALL_DIR/bin/$name"
+            [ "$name" = "xray" ] && OWN_XRAY="$INSTALL_DIR/bin/xray"
+            continue
+        fi
+        install -m 0755 "$b" "$dest"
     done
     progress "Tunnel binaries installed to /usr/local/bin (gost, rathole, chisel, frpc, frps, backhaul, udp2raw, nfqws, smite-udp-relay, rstund, rstunc, xray, hysteria, tuic-server, tuic-client, usque)"
 else
@@ -357,6 +386,13 @@ EOF
     progress "Configuration written to $CONFIG_DIR/.env"
 fi
 
+# A binary kept out of /usr/local/bin (safe mode) is handed to the node explicitly.
+if [ -n "${OWN_XRAY:-}" ] && [ -f "$CONFIG_DIR/.env" ]; then
+    sed -i '/^XRAY_BINARY=/d' "$CONFIG_DIR/.env"
+    echo "XRAY_BINARY=\"$OWN_XRAY\"" >> "$CONFIG_DIR/.env"
+    progress "XRAY_BINARY set to $OWN_XRAY"
+fi
+
 # Refresh SMITE_VERSION in .env so the node reports the installed version
 if [ -f "$BUNDLE_DIR/VERSION" ]; then
     BUNDLE_VERSION="$(cat "$BUNDLE_DIR/VERSION" | tr -d '[:space:]')"
@@ -371,6 +407,9 @@ if [ -f "$BUNDLE_DIR/VERSION" ]; then
 fi
 
 # --- Network optimizations ---
+if [ "$SAFE_INSTALL" = "1" ]; then
+    progress "Safe mode: sysctl, limits, BBR and kernel-module changes skipped"
+else
 echo ""
 echo "Applying network optimizations..."
 if [ -f "/etc/sysctl.conf" ]; then
@@ -446,6 +485,7 @@ for mod in nfnetlink nfnetlink_queue xt_NFQUEUE xt_mark ip_tables iptable_nat ip
         echo "$mod" | tee -a /etc/modules-load.d/smite.conf > /dev/null 2>&1 || echo "$mod" >> /etc/modules 2>/dev/null || true
     fi
 done
+fi
 
 # --- CLI ---
 echo ""

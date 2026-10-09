@@ -177,6 +177,8 @@ class ProvisionRequest(BaseModel):
     xui_artifact: Optional[str] = None
     system_upgrade: bool = True
     clean_takeover: bool = False
+    safe_install: Optional[bool] = None
+    force_overwrite: bool = False
 
 
 @router.post("/install")
@@ -288,6 +290,8 @@ async def start_install(req: ProvisionRequest, _user=Depends(get_current_user)):
         ca_pem=ca_pem,
         system_upgrade=req.system_upgrade,
         clean_takeover=req.clean_takeover,
+        safe_install=req.safe_install,
+        force_overwrite=req.force_overwrite,
         bundle_candidates=bundle_candidates,
     )
 

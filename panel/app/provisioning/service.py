@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shlex
 import threading
 import uuid
@@ -110,6 +111,13 @@ class ProvisionParams:
     # Run apt-get update + upgrade on the target before installing.
     system_upgrade: bool = True
     clean_takeover: bool = False
+    # None = decide from what the server already runs (a live server gets the safe install);
+    # True/False force it. Safe install never touches sysctl, kernel modules, system xray,
+    # or the package set, and skips the apt upgrade.
+    safe_install: Optional[bool] = None
+    # Allow the WireGuard/OpenVPN/WARP steps to run although the server already has a
+    # WireGuard/OpenVPN server (their installers would replace its keys and clients).
+    force_overwrite: bool = False
     # All uploaded Smite offline bundles (the panel auto-picks the one matching
     # the target's arch + Python version).
     bundle_candidates: List[str] = field(default_factory=list)
@@ -124,6 +132,7 @@ class ProvisioningJob:
         self.results: Dict[str, Any] = {}
         self.error: Optional[str] = None
         self.had_error = False
+        self.safe_install = False
         self.created_at = datetime.utcnow()
         self.finished_at: Optional[datetime] = None
         self._lock = threading.Lock()
@@ -284,6 +293,15 @@ def _execute(job: ProvisioningJob) -> None:
         arch, os_id = _detect_target(ssh, job)
         job.results["target"] = {"arch": arch, "os": os_id, "host": p.host}
 
+        live = _detect_live_services(ssh)
+        safe = p.safe_install if p.safe_install is not None else bool(live)
+        job.safe_install = safe
+        job.results["target"]["live_services"] = live
+        job.results["target"]["safe_install"] = safe
+        if safe:
+            why = ", ".join(live) if live else "requested"
+            job.log(f"Safe install ON ({why}): sysctl, kernel modules, system xray and the apt upgrade are left alone.", "warn")
+
         # Always prepare the server first: refresh package lists, optionally
         # upgrade, and install python/venv/curl prerequisites. This must run
         # before any component so apt-based installers have what they need.
@@ -291,7 +309,7 @@ def _execute(job: ProvisioningJob) -> None:
             job,
             "prepare",
             "Prepare server (update & prerequisites)",
-            lambda: _prepare_server(ssh, job, os_id, p.system_upgrade),
+            lambda: _prepare_server(ssh, job, os_id, p.system_upgrade and not job.safe_install),
         )
 
         # Detect the target's Python AFTER prepare so it reflects the installed
@@ -419,6 +437,42 @@ _UPGRADE_BLOCK = """echo "Upgrading installed packages (apt-get upgrade; this ca
 apt-get -y -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" upgrade || \\
     echo "WARNING: apt-get upgrade reported errors (continuing)."
 """
+
+
+_LIVE_PROBE = r"""
+for f in /etc/wireguard/*.conf; do [ -e "$f" ] && echo "wireguard:$(basename "$f" .conf)"; done
+command -v wg >/dev/null 2>&1 && for i in $(wg show interfaces 2>/dev/null); do echo "wireguard-up:$i"; done
+for f in /etc/openvpn/server.conf /etc/openvpn/server/*.conf; do [ -e "$f" ] && echo "openvpn:$(basename "$f" .conf)"; done
+for s in x-ui 3x-ui nginx; do systemctl is-active --quiet "$s" 2>/dev/null && echo "service:$s"; done
+[ -d /etc/x-ui ] && echo "service:x-ui-config"
+true
+"""
+
+
+def _detect_live_services(ssh: SSHSession) -> List[str]:
+    """What this server already runs for someone. Read-only; empty list = looks idle."""
+    try:
+        _, out = ssh.run(_LIVE_PROBE, timeout=30)
+    except Exception:  # noqa: BLE001
+        return []
+    seen: List[str] = []
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if re.fullmatch(r"(wireguard|wireguard-up|openvpn|service):[A-Za-z0-9._-]+", line) and line not in seen:
+            seen.append(line)
+    return seen
+
+
+def _refuse_overwrite(job: ProvisioningJob, ssh: SSHSession, what: str, prefixes: tuple) -> None:
+    """WireGuard/OpenVPN installers regenerate keys and wipe client lists: never over a live one."""
+    if job.params.force_overwrite:
+        return
+    found = [x for x in _detect_live_services(ssh) if x.split(":", 1)[0] in prefixes]
+    if found:
+        raise ProvisioningError(
+            f"{what} refused: this server already has {', '.join(found)}. The installer would replace its keys "
+            f"and clients. Nothing was changed. Enable 'force overwrite' only if you really want that."
+        )
 
 
 def _prepare_server(ssh: SSHSession, job: ProvisioningJob, os_id: str, do_upgrade: bool) -> Dict[str, Any]:
@@ -838,6 +892,8 @@ def _install_node(ssh: SSHSession, job: ProvisioningJob, arch: str, py: str) -> 
         f"PANEL_CA_FILE={REMOTE_CA} "
         f"CLEAN_TAKEOVER={'1' if p.clean_takeover else '0'}"
     )
+    if job.safe_install:
+        env += " SMITE_SAFE_INSTALL=1"
 
     if bundle:
         if p.bundle_path and Path(bundle) != Path(p.bundle_path):
@@ -995,6 +1051,7 @@ def _install_wireguard(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
     if p.role != "foreign":
         raise ProvisioningError("WireGuard installation is only supported on foreign servers.")
 
+    _refuse_overwrite(job, ssh, "WireGuard install", ("wireguard", "wireguard-up"))
     job.log("Uploading WireGuard installer script ...", "info")
     ssh.put_text(_read_script("install-wireguard.sh"), REMOTE_WG_SCRIPT, mode=0o755)
 
@@ -1044,6 +1101,7 @@ def _install_openvpn(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
     if p.role != "foreign":
         raise ProvisioningError("OpenVPN installation is only supported on foreign servers.")
 
+    _refuse_overwrite(job, ssh, "OpenVPN install", ("openvpn",))
     job.log("Packaging OpenVPN installer bundle ...", "info")
     bundle = _make_bundle(OPENVPN_BUNDLE_DIR)
     try:
@@ -1115,6 +1173,7 @@ def _install_warp(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
     if p.role != "foreign":
         raise ProvisioningError("WARP installation is only supported on foreign servers.")
 
+    _refuse_overwrite(job, ssh, "WARP install", ("wireguard", "wireguard-up"))
     job.log("Packaging WARP (wginstaller-proxy) installer bundle ...", "info")
     bundle = _make_bundle(WARP_BUNDLE_DIR)
     try:

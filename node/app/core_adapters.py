@@ -9,7 +9,17 @@ import logging
 from pathlib import Path
 import shutil
 
+from app.log_guard import open_log
+
 logger = logging.getLogger(__name__)
+
+
+def _udp2raw_log_level(spec) -> int:
+    """udp2raw --log-level (0 never .. 2 error, 3 warn, 4 info .. 6 trace). Default 2."""
+    try:
+        return min(6, max(0, int(spec.get("udp2raw_log_level", 2))))
+    except (TypeError, ValueError):
+        return 2
 
 
 def _tail_lines(path, max_lines: int = 80, max_bytes: int = 65536):
@@ -153,7 +163,7 @@ class RatholeAdapter:
         write, stalls, and the tunnel silently drops. Writing to a file avoids it.
         """
         log_path = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_path, "w", buffering=1)
+        log_f = open_log(log_path)
         env = os.environ.copy()
         tls12_conf = self.config_dir / "openssl_tls12.cnf"
         if not tls12_conf.exists():
@@ -586,7 +596,7 @@ class BackhaulAdapter:
             
             binary_path = self._resolve_binary_path()
             log_path = self.config_dir / f"backhaul_{tunnel_id}.log"
-            log_fh = log_path.open("w", buffering=1)
+            log_fh = open_log(log_path)
             log_fh.write(f"Starting Backhaul server for tunnel {tunnel_id}\n")
             log_fh.write(self._render_toml({"server": server_config}))
             log_fh.flush()
@@ -650,7 +660,7 @@ class BackhaulAdapter:
             binary_path = self._resolve_binary_path()
 
             log_path = self.config_dir / f"backhaul_{tunnel_id}.log"
-            log_fh = log_path.open("w", buffering=1)
+            log_fh = open_log(log_path)
             log_fh.write(f"Starting Backhaul client for tunnel {tunnel_id}\n")
             log_fh.write(self._render_toml({"client": config_dict}))
             log_fh.flush()
@@ -825,7 +835,7 @@ class ChiselAdapter:
                 cmd.extend(["--fingerprint", fingerprint])
             
             log_file = self.config_dir / f"{tunnel_id}.log"
-            log_f = open(log_file, 'w', buffering=1)
+            log_f = open_log(log_file)
             try:
                 log_f.write(f"Starting chisel server for tunnel {tunnel_id}\n")
                 log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -895,7 +905,7 @@ class ChiselAdapter:
             logger.info(f"Chisel tunnel {tunnel_id}: ports={ports}, server_url={server_url}")
             
             log_file = self.config_dir / f"{tunnel_id}.log"
-            log_f = open(log_file, 'w', buffering=1)
+            log_f = open_log(log_file)
             try:
                 log_f.write(f"Starting chisel client for tunnel {tunnel_id}\n")
                 log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -1057,7 +1067,7 @@ class FrpAdapter:
             ]
             
             log_file = self.config_dir / f"{tunnel_id}.log"
-            log_f = open(log_file, 'w', buffering=1)
+            log_f = open_log(log_file)
             try:
                 log_f.write(f"Starting FRP server for tunnel {tunnel_id}\n")
                 log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -1148,7 +1158,7 @@ serverPort: {server_port}
             ]
             
             log_file = self.config_dir / f"{tunnel_id}.log"
-            log_f = open(log_file, 'w', buffering=1)
+            log_f = open_log(log_file)
             try:
                 log_f.write(f"Starting FRP client for tunnel {tunnel_id}\n")
                 log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -1340,7 +1350,7 @@ class GostAdapter:
                 raise ValueError(f"Unsupported GOST tunnel type: {tunnel_type}")
         
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, 'w', buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting GOST forwarding for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -1567,6 +1577,10 @@ class Udp2rawAdapter:
             "--auth-mode", str(auth_mode),
             "-a",  # auto add/remove the iptables rule needed by faketcp/icmp raw modes
             "--fix-gro",
+            # Default is INFO, which prints a WARN line for every packet over ~1375 bytes
+            # ("huge packet"): gigabytes a day under load. Errors are enough here.
+            "--log-level", str(_udp2raw_log_level(spec)),
+            "--disable-color",
         ]
         if spec.get("seq_mode"):
             cmd.extend(["--seq-mode", str(spec.get("seq_mode"))])
@@ -1577,7 +1591,7 @@ class Udp2rawAdapter:
         self._kill_stale_on_addr(str(local_flag_addr))
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, 'w', buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting udp2raw {mode} for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -1838,7 +1852,7 @@ class TrustTunnelAdapter:
             cmd += timeouts + ["--wait-before-retry-ms", str(spec.get("wait_before_retry_ms", 3000))]
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting rstun {mode} for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -2603,7 +2617,7 @@ class ZapretAdapter:
         # Start nfqws first. --queue-bypass means traffic flows untouched until the
         # iptables rules below are installed, so this ordering never drops packets.
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting zapret/nfqws for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -2912,7 +2926,7 @@ class SniSpoofAdapter:
 
         cmd = [str(binary_path), "run", "-c", str(config_file)]
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting snispoof/xray front proxy for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -3214,7 +3228,7 @@ class Hysteria2Adapter:
         env["HYSTERIA_LOG_LEVEL"] = str(spec.get("log_level") or "warn")
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting hysteria2 {mode} for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -3477,7 +3491,7 @@ class TuicAdapter:
         env = os.environ.copy()
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting tuic {mode} for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -3647,7 +3661,7 @@ class WarpAdapter:
         env["HOME"] = str(self.config_dir)
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting usque warp socks for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")
@@ -3905,7 +3919,7 @@ class Obfs4Adapter:
             cmd += ["-F", chain]
 
         log_file = self.config_dir / f"{tunnel_id}.log"
-        log_f = open(log_file, "w", buffering=1)
+        log_f = open_log(log_file)
         try:
             log_f.write(f"Starting obfs4 (gost) {mode} for tunnel {tunnel_id}\n")
             log_f.write(f"Command: {' '.join(cmd)}\n")

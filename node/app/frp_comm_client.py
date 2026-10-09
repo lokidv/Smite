@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Optional
 from app.config import settings
+from app.log_guard import open_log
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +117,7 @@ proxies:
             binary_path = self._resolve_binary_path()
             cmd = [str(binary_path), "-c", str(self.config_file)]
             
-            log_f = open(self.log_file, 'w', buffering=1)
+            log_f = open_log(self.log_file)
             log_f.write(f"Starting FRP communication client\n")
             log_f.write(f"Server: {server_addr}:{server_port}\n")
             log_f.write(f"Local: 127.0.0.1:{self.local_port}\n")

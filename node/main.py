@@ -95,6 +95,12 @@ async def lifespan(app: FastAPI):
     adapter_manager = AdapterManager()
     app.state.adapter_manager = adapter_manager
 
+    # Housekeeping: cap every tunnel log and drop the logs of tunnels that no longer exist,
+    # so a chatty core can never fill the disk. Never touches a running tunnel.
+    log_janitor = LogJanitor(active_ids=lambda: list(adapter_manager.tunnel_configs.keys()))
+    log_janitor.start()
+    app.state.log_janitor = log_janitor
+
     # Restore-guard: before re-applying persisted tunnels, prune any the panel no
     # longer assigns to this node (closes the post-restart window where stale /
     # mis-routed clients would otherwise come back and fight for the control port).
@@ -114,6 +120,7 @@ async def lifespan(app: FastAPI):
     app.state.watchdog_task = watchdog_task
     
     yield
+    log_janitor.stop()
     if hasattr(app.state, 'watchdog_task') and app.state.watchdog_task:
         app.state.watchdog_task.cancel()
         try:

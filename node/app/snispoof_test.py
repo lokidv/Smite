@@ -19,6 +19,7 @@ Everything runs on the iran node next to the live tunnel; the panel only
 orchestrates and persists the chosen combo.
 """
 import logging
+from app.log_guard import open_log
 import socket
 import subprocess
 import time
@@ -154,7 +155,7 @@ class _Tester:
             json.dump(config, f, indent=2)
         binary = _resolve_xray(self.adapter_manager)
         log_file = self.dir / "client.log"
-        self._log = open(log_file, "w", buffering=1)
+        self._log = open_log(log_file)
         self.proc = subprocess.Popen(
             [str(binary), "run", "-c", str(config_file)],
             stdout=self._log,

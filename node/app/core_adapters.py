@@ -2051,6 +2051,21 @@ def start_nfqws(nfqws_bin: str, queue: int, filter_udp: str, desync: List[str], 
     raise RuntimeError(f"nfqws could not start on queue {queue}: {last}")
 
 
+def kill_stale_udp_relay(listen_port) -> None:
+    """Stop a smite-udp-relay that LISTENS on this UDP port (an orphan left by an old run).
+
+    The relay's command line is ``smite-udp-relay <listen> <target_ip> <target_port>``, so only
+    its first argument is matched. The old pattern ``smite-udp-relay.*<port>`` also hit every relay
+    that merely forwards TO that port (the zapret / multi-port relays pointing at the same foreign
+    WireGuard port), so each awg/fec apply -- every 5 minutes with auto-restart -- killed them.
+    """
+    try:
+        subprocess.run(["pkill", "-f", rf"^[^ ]*smite-udp-relay {int(listen_port)} "], check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
 def start_udp_relay(listen_port: int, target_ip: str, target_port: int, log_path: Path,
                     attempts: int = 3) -> subprocess.Popen:
     """Start smite-udp-relay and prove it is actually listening before returning.
@@ -4283,10 +4298,7 @@ class AwgWsAdapter:
             ws_spec["target_port"] = ports[0]
         tp = ws_spec.get("target_port") or (ports[0] if ports else None)
         if tp:
-            try:
-                subprocess.run(["pkill", "-f", f"smite-udp-relay.*{tp}"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            kill_stale_udp_relay(tp)
         return self._inner.apply(tunnel_id, ws_spec)
 
     def remove(self, tunnel_id: str) -> bool:
@@ -4326,10 +4338,7 @@ class FecFakeTcpAdapter:
         ports = fec_spec.get("ports", [])
         tp = fec_spec.get("target_port") or fec_spec.get("listen_port") or (ports[0] if ports else None)
         if tp:
-            try:
-                subprocess.run(["pkill", "-f", f"smite-udp-relay.*{tp}"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
+            kill_stale_udp_relay(tp)
         return self._inner.apply(tunnel_id, fec_spec)
 
     def remove(self, tunnel_id: str) -> bool:

@@ -27,6 +27,7 @@ from app.provisioning.service import (
     ProvisionParams,
     apply_proxy_update,
     create_job,
+    find_active_job,
     get_job,
     list_jobs,
     run_job,
@@ -212,6 +213,20 @@ async def start_install(req: ProvisionRequest, _user=Depends(get_current_user)):
         raise HTTPException(status_code=400, detail="Proxy mode requires a proxy IP and port")
     if not req.host or not req.username or not req.password:
         raise HTTPException(status_code=400, detail="host, username and password are required")
+
+    # One install per server at a time: a second one fights the first over apt locks and the same
+    # slow route. The running job keeps going even when the page is closed.
+    active = find_active_job(req.host)
+    if active is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"An install for {req.host} is already running (job {active.id}, started "
+                f"{active.created_at.strftime('%H:%M')} UTC, last activity "
+                f"{active.last_activity.strftime('%H:%M:%S')} UTC). It continues even if you leave this page. "
+                f"Wait for it to finish; if it shows no new lines for 20 minutes you can start it again."
+            ),
+        )
 
     artifacts_dir = _artifacts_dir()
 

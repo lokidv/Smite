@@ -134,6 +134,7 @@ class ProvisioningJob:
         self.had_error = False
         self.safe_install = False
         self.created_at = datetime.utcnow()
+        self.last_activity = self.created_at
         self.finished_at: Optional[datetime] = None
         self._lock = threading.Lock()
 
@@ -146,6 +147,7 @@ class ProvisioningJob:
         }
         with self._lock:
             self.logs.append(entry)
+            self.last_activity = datetime.utcnow()
         logger.info("[provision %s] %s", self.id, message)
 
     def snapshot(self) -> Dict[str, Any]:
@@ -189,6 +191,24 @@ def create_job(params: ProvisionParams) -> ProvisioningJob:
     return job
 
 
+# A job that has logged nothing for this long is considered dead and no longer blocks a new install.
+JOB_SILENCE_LIMIT_SECONDS = 20 * 60
+
+
+def find_active_job(host: str) -> Optional[ProvisioningJob]:
+    """A still-running install for ``host``, if any.
+
+    Two installs on one server fight over the apt/dpkg lock and the same slow route; the
+    second one used to fail with an unrelated-looking SSH error while the first kept going."""
+    now = datetime.utcnow()
+    with _JOBS_LOCK:
+        for j in _JOBS.values():
+            if j.params.host == host and j.status in ("pending", "running"):
+                if (now - j.last_activity).total_seconds() < JOB_SILENCE_LIMIT_SECONDS:
+                    return j
+    return None
+
+
 def get_job(job_id: str) -> Optional[ProvisioningJob]:
     with _JOBS_LOCK:
         return _JOBS.get(job_id)
@@ -216,8 +236,15 @@ async def run_job(job: ProvisioningJob) -> None:
         job.status = "error" if job.had_error else "success"
     except Exception as exc:  # noqa: BLE001
         job.status = "error"
-        job.error = str(exc)
-        job.log(f"Job failed: {exc}", "error")
+        job.error = f"{type(exc).__name__}: {exc}"
+        job.log(f"Job failed: {type(exc).__name__}: {exc}", "error")
+        if "channel" in str(exc).lower() or "ssh" in str(exc).lower() or isinstance(exc, (EOFError, OSError)):
+            job.log(
+                "The SSH route to this server was unreliable. The server may already have finished installing: "
+                "check the Nodes/Servers page, and run the install again only if it is not listed "
+                "(a second run continues where the first stopped).",
+                "warn",
+            )
     finally:
         job.finished_at = datetime.utcnow()
         job.log(f"Job finished with status: {job.status}", "step")
@@ -312,6 +339,9 @@ def _execute(job: ProvisioningJob) -> None:
             "Prepare server (update & prerequisites)",
             lambda: _prepare_server(ssh, job, os_id, p.system_upgrade and not job.safe_install),
         )
+        # A package upgrade restarts dbus/logind/apparmor and friends; the old SSH session (and the
+        # next channel opened on it) can hang for a long time afterwards. Continue on a fresh one.
+        ssh.reconnect("Package upgrade finished, opening a fresh SSH session")
 
         # Detect the target's Python AFTER prepare so it reflects the installed
         # interpreter (used to pick the matching offline bundle).
@@ -359,7 +389,10 @@ def _step(job: ProvisioningJob, name: str, label: str, fn) -> None:
 
 
 def _run(job: ProvisioningJob, ssh: SSHSession, command: str, timeout: float = 1800.0, allow_fail: bool = False) -> tuple[int, str]:
-    code, out = ssh.run(command, timeout=timeout, on_output=lambda line: job.log(line, "output"))
+    # Anything that may run for minutes (apt, installers) runs detached on the target and is polled:
+    # a dropped SSH connection then costs nothing and the command is never started twice.
+    code, out = ssh.run(command, timeout=timeout, on_output=lambda line: job.log(line, "output"),
+                        detach=timeout >= 120)
     if code != 0 and not allow_fail:
         raise ProvisioningError(f"remote command exited with code {code}")
     return code, out
@@ -692,6 +725,21 @@ def _make_bundle(src_dir: Path) -> str:
     return tmp
 
 
+def _upload(job: ProvisioningJob, ssh: SSHSession, local_path: str, remote_path: str) -> int:
+    """ssh.put_file with a progress line every 10 % for big files (resumes by itself after a drop)."""
+    state = {"next": 10}
+
+    def _progress(sent: int, total: int) -> None:
+        if total < 5 * 1024 * 1024:
+            return
+        pct = int(sent * 100 / total)
+        if pct >= state["next"]:
+            job.log(f"Uploading {Path(local_path).name}: {pct}% ({sent // (1024 * 1024)} of {total // (1024 * 1024)} MB)", "info")
+            state["next"] = (pct // 10 + 1) * 10
+
+    return ssh.put_file(local_path, remote_path, progress=_progress)
+
+
 def _fetch_and_push_bundle(job: ProvisioningJob, ssh: SSHSession, url: str, asset: str) -> None:
     """Download the release bundle on the panel and upload it to the target.
 
@@ -723,7 +771,7 @@ def _fetch_and_push_bundle(job: ProvisioningJob, ssh: SSHSession, url: str, asse
         try:
             if cand.is_file() and cand.stat().st_size > 50 * 1024 * 1024:
                 job.log(f"Panel using locally cached bundle {cand.name} ({cand.stat().st_size} bytes); uploading to target ...", "info")
-                ssh.put_file(str(cand), REMOTE_BUNDLE)
+                _upload(job, ssh, str(cand), REMOTE_BUNDLE)
                 return
         except Exception:
             pass
@@ -754,7 +802,7 @@ def _fetch_and_push_bundle(job: ProvisioningJob, ssh: SSHSession, url: str, asse
 
         job.log(f"Panel downloaded {asset} ({size} bytes); uploading to the target ...", "info")
         try:
-            ssh.put_file(tmp, REMOTE_BUNDLE)
+            _upload(job, ssh, tmp, REMOTE_BUNDLE)
         except SSHError as exc:
             raise ProvisioningError(
                 f"Could not upload the bundle to the target: {exc}. The target's network "
@@ -905,7 +953,7 @@ def _install_node(ssh: SSHSession, job: ProvisioningJob, arch: str, py: str) -> 
                 "info",
             )
         job.log(f"Uploading offline bundle ({Path(bundle).name}) ...", "info")
-        size = ssh.put_file(bundle, REMOTE_BUNDLE)
+        size = _upload(job, ssh, bundle, REMOTE_BUNDLE)
         job.log(f"Bundle uploaded ({size} bytes). Extracting ...", "info")
         _run(
             job,
@@ -1014,7 +1062,7 @@ def _install_xui(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
         )
     if p.xui_tarball_path:
         job.log(f"Uploading 3x-ui tarball ({Path(p.xui_tarball_path).name}) ...", "info")
-        ssh.put_file(p.xui_tarball_path, REMOTE_XUI_TARBALL)
+        _upload(job, ssh, p.xui_tarball_path, REMOTE_XUI_TARBALL)
         env_parts.append(f"XUI_TARBALL={REMOTE_XUI_TARBALL}")
     if p.xui_port:
         env_parts.append(f"XUI_PORT={shlex.quote(str(p.xui_port))}")
@@ -1107,7 +1155,7 @@ def _install_openvpn(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
     bundle = _make_bundle(OPENVPN_BUNDLE_DIR)
     try:
         job.log(f"Uploading OpenVPN installer bundle ({Path(bundle).name}) ...", "info")
-        size = ssh.put_file(bundle, REMOTE_OVPN_BUNDLE)
+        size = _upload(job, ssh, bundle, REMOTE_OVPN_BUNDLE)
         job.log(f"Bundle uploaded ({size} bytes).", "info")
     finally:
         try:
@@ -1179,7 +1227,7 @@ def _install_warp(ssh: SSHSession, job: ProvisioningJob) -> Dict[str, Any]:
     bundle = _make_bundle(WARP_BUNDLE_DIR)
     try:
         job.log(f"Uploading WARP installer bundle ({Path(bundle).name}) ...", "info")
-        size = ssh.put_file(bundle, REMOTE_WARP_BUNDLE)
+        size = _upload(job, ssh, bundle, REMOTE_WARP_BUNDLE)
         job.log(f"Bundle uploaded ({size} bytes).", "info")
     finally:
         try:
@@ -1322,6 +1370,7 @@ def apply_proxy_update(
             f"{' '.join(env_parts)} bash {REMOTE_UPDATE_PROXY_SCRIPT}",
             timeout=1200,
             on_output=_sink,
+            detach=True,
         )
         if code != 0:
             raise ProvisioningError(f"update-proxy exited with code {code}")

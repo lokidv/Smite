@@ -4,7 +4,8 @@ import os
 import ssl
 import logging
 import asyncio
-from typing import Dict, Any, Optional, Tuple
+import re
+from typing import Dict, Any, List, Optional, Tuple
 
 
 def _node_auth_headers() -> Dict[str, str]:
@@ -14,10 +15,24 @@ def _node_auth_headers() -> Dict[str, str]:
 
 
 # Iran's filter silently drops a plain-HTTP request whose request line contains
-# "tunnel" (also "v2ray"), so a panel inside Iran could never apply, remove or
-# query tunnels on a node abroad: the request just timed out. Nodes serve the
-# same routes under /api/agent/t/ too; the old path stays as the fallback for
-# nodes that predate the alias (they answer the alias with 404).
+# "tunnel" (also "v2ray"), so a panel inside Iran could not apply, remove or
+# query tunnels on a node abroad: the request just timed out (an empty
+# "Network error:" in the UI). It matches the literal text, and only for some
+# destinations (a node in Frankfurt worked while one in New York did not).
+#
+# The fix needs nothing on the node: the first letter of every such word is sent
+# percent-encoded ("/api/agent/%74unnels/apply"). HTTP servers decode the path and
+# query before routing, so every node, old or new, accepts it. Nodes also serve
+# the same routes under /api/agent/t/ (a second fallback, new nodes only: older
+# ones answer it with 404); the plain path stays as the last resort.
+_FILTERED_WORDS = re.compile(r"(tunnel|v2ray)", re.IGNORECASE)
+
+
+def evade_filter(target: str) -> str:
+    """Percent-encode the first letter of each filtered word in a path/query (never in the host)."""
+    return _FILTERED_WORDS.sub(lambda m: f"%{ord(m.group(0)[0]):02X}{m.group(0)[1:]}", target)
+
+
 _AGENT_ALIASES = {
     "/api/agent/tunnels/apply": "/api/agent/t/apply",
     "/api/agent/tunnels/remove": "/api/agent/t/remove",
@@ -44,6 +59,8 @@ class NodeClient:
     
     def __init__(self):
         self.timeout = httpx.Timeout(30.0)
+        # node id -> which request form last got through ("enc" | "alias" | "plain"), tried first next time
+        self._good_kind: Dict[str, str] = {}
     
     async def _get_frp_settings(self) -> Optional[Dict[str, Any]]:
         """Get FRP communication settings"""
@@ -103,23 +120,50 @@ class NodeClient:
                 return {"status": "error", "message": f"Node {node_id} not found"}
             
             node_address, using_frp = await self._get_node_address(node)
-            alias = _AGENT_ALIASES.get(endpoint)
-            if alias:
-                res = await self._post(node_id, f"{node_address.rstrip('/')}{alias}", data, req_timeout, using_frp)
-                if res is not None:
-                    return res
-            return await self._post(node_id, f"{node_address.rstrip('/')}{endpoint}", data, req_timeout, using_frp,
-                                    allow_404=True)
+
+        base = node_address.rstrip("/")
+        variants = self._variants(node_id, endpoint)
+        last: Optional[Dict[str, Any]] = None
+        for i, (kind, path) in enumerate(variants):
+            is_last = i == len(variants) - 1
+            # Several forms to try: do not spend three full timeouts on one that is being dropped.
+            res = await self._post(node_id, f"{base}{path}", data, req_timeout, using_frp,
+                                   allow_404=is_last, max_retries=None if is_last else 2)
+            if res is None:  # 404: this node does not know that name (old node, alias)
+                continue
+            if res.get("status") == "error" and str(res.get("message", "")).startswith("Network error") and not is_last:
+                last = res
+                continue
+            if not str(res.get("message", "")).startswith("Network error"):
+                if self._good_kind.get(node_id) != kind and len(variants) > 1:
+                    logger.info(f"[HTTP] node {node_id}: '{kind}' request form works, using it first from now on")
+                self._good_kind[node_id] = kind
+            return res
+        return last or {"status": "error", "message": f"Network error: no response from node {node_id}"}
+
+    def _variants(self, node_id: str, endpoint: str) -> List[Tuple[str, str]]:
+        """Request forms for an endpoint, the one that worked last time first."""
+        out: List[Tuple[str, str]] = []
+        enc = evade_filter(endpoint)
+        if enc != endpoint:
+            out.append(("enc", enc))
+        alias = _AGENT_ALIASES.get(endpoint)
+        if alias:
+            out.append(("alias", alias))
+        out.append(("plain", endpoint))
+        good = self._good_kind.get(node_id)
+        out.sort(key=lambda kv: 0 if kv[0] == good else 1)  # stable: others keep their order
+        return out
 
     async def _post(self, node_id: str, url: str, data: Dict[str, Any], req_timeout, using_frp: bool,
-                    allow_404: bool = False) -> Optional[Dict[str, Any]]:
+                    allow_404: bool = False, max_retries: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """POST with retries. Returns None for a 404 when allow_404 is False (alias fallback)."""
         comm_type = "FRP" if using_frp else "HTTP"
         logger.debug(f"[{comm_type}] Sending request to node {node_id}: {url}")
 
         try:
             # Retry logic for connections to stabilize
-            max_retries = 5 if using_frp else 3
+            max_retries = max_retries or (5 if using_frp else 3)
             last_error = None
             
             for attempt in range(max_retries):
@@ -144,7 +188,10 @@ class NodeClient:
                             await asyncio.sleep(0.5)
                         continue
                     else:
-                        error_msg = f"Network error: {str(e)}"
+                        error_msg = f"Network error: {type(e).__name__}: {str(e)}".rstrip(": ")
+                        if isinstance(e, (httpx.ReadTimeout, httpx.ReadError, httpx.RemoteProtocolError)):
+                            error_msg += (" (the node accepted the connection but never answered this request; a network "
+                                          "filter dropping it is the usual cause)")
                         if using_frp:
                             remote_port = url.split(":")[-1].split("/")[0] if ":" in url else "unknown"
                             error_msg += f" (FRP tunnel connection failed after {max_retries} attempts. The panel may not be able to reach FRP server on 127.0.0.1:{remote_port}. Check if panel and FRP server are in the same network namespace, or check FRP server logs.)"

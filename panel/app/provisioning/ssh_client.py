@@ -33,12 +33,21 @@ class SSHSession:
         password: str,
         port: int = 22,
         connect_timeout: float = 30.0,
+        connect_attempts: int = 4,
+        io_timeout: float = 120.0,
+        on_retry: Optional[OutputCallback] = None,
     ) -> None:
         self.host = host
         self.username = username
         self.password = password
         self.port = port
         self.connect_timeout = connect_timeout
+        # Long routes (Iran -> abroad) lose or stall handshakes now and then: one failed
+        # attempt must not fail a whole install, so connecting is retried.
+        self.connect_attempts = max(1, connect_attempts)
+        # An upload that makes no progress for this long is aborted instead of hanging for minutes.
+        self.io_timeout = io_timeout
+        self.on_retry = on_retry
         self._client: Optional[paramiko.SSHClient] = None
         self._sftp: Optional[paramiko.SFTPClient] = None
 
@@ -49,23 +58,54 @@ class SSHSession:
                 "The 'paramiko' package is not installed on the panel. "
                 "Rebuild/update the panel (pip install -r requirements.txt) to use remote provisioning."
             )
-        client = paramiko.SSHClient()
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        try:
-            client.connect(
-                self.host,
-                port=self.port,
-                username=self.username,
-                password=self.password,
-                timeout=self.connect_timeout,
-                banner_timeout=self.connect_timeout,
-                auth_timeout=self.connect_timeout,
-                allow_agent=False,
-                look_for_keys=False,
-            )
-        except Exception as exc:  # noqa: BLE001 - surface a clean message
-            raise SSHError(f"SSH connection to {self.host}:{self.port} failed: {exc}") from exc
-        self._client = client
+        last_exc: Optional[BaseException] = None
+        for attempt in range(1, self.connect_attempts + 1):
+            client = paramiko.SSHClient()
+            client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            try:
+                client.connect(
+                    self.host,
+                    port=self.port,
+                    username=self.username,
+                    password=self.password,
+                    timeout=self.connect_timeout,
+                    banner_timeout=self.connect_timeout,
+                    auth_timeout=self.connect_timeout,
+                    allow_agent=False,
+                    look_for_keys=False,
+                )
+            except paramiko.AuthenticationException as exc:
+                # Wrong password / root login refused: retrying only risks a fail2ban lockout.
+                client.close()
+                raise SSHError(
+                    f"SSH login to {self.host}:{self.port} as '{self.username}' was rejected "
+                    f"(wrong password, or password login for this user is disabled): {exc}"
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - network trouble: try again
+                client.close()
+                last_exc = exc
+                if attempt < self.connect_attempts:
+                    delay = min(3 * attempt, 12)
+                    if self.on_retry:
+                        self.on_retry(
+                            f"SSH connect attempt {attempt}/{self.connect_attempts} to {self.host}:{self.port} failed "
+                            f"({type(exc).__name__}: {exc}); retrying in {delay}s"
+                        )
+                    time.sleep(delay)
+                    continue
+                raise SSHError(
+                    f"SSH connection to {self.host}:{self.port} failed after {self.connect_attempts} attempts: "
+                    f"{type(exc).__name__}: {exc}. The route to this server is unreliable right now; "
+                    f"if the node software is already installed it may still register on its own."
+                ) from exc
+            else:
+                transport = client.get_transport()
+                if transport is not None:
+                    # Keep NAT/firewall state alive during long remote commands, and notice a dead peer.
+                    transport.set_keepalive(15)
+                self._client = client
+                return
+        raise SSHError(f"SSH connection to {self.host}:{self.port} failed: {last_exc}")
 
     def close(self) -> None:
         if self._sftp is not None:
@@ -194,6 +234,7 @@ class SSHSession:
         sftp = self._ensure_sftp()
         self._mkdir_p(posixpath.dirname(remote_path))
         try:
+            sftp.get_channel().settimeout(self.io_timeout)  # no progress for this long -> fail, do not hang
             sftp.put(local_path, remote_path)
             return sftp.stat(remote_path).st_size or 0
         except Exception as exc:  # noqa: BLE001

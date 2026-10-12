@@ -280,7 +280,8 @@ def _execute(job: ProvisioningJob) -> None:
     p = job.params
     job.log(f"Connecting to {p.host}:{p.ssh_port} as {p.username} ...", "step")
     try:
-        ssh = SSHSession(p.host, p.username, p.password, p.ssh_port)
+        ssh = SSHSession(p.host, p.username, p.password, p.ssh_port,
+                         on_retry=lambda msg: job.log(msg, "warn"))
         ssh.connect()
     except SSHError as exc:
         job.error = str(exc)

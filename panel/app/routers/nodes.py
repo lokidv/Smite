@@ -6,12 +6,33 @@ from typing import List
 from datetime import datetime
 from pydantic import BaseModel
 import httpx
+import ipaddress
 import logging
 import os
 
 
 def _node_auth_enforced() -> bool:
     return os.environ.get("NODE_AUTH_ENFORCE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _new_registration_allowed(claimed_ip: str, client_ip: str) -> bool:
+    """A brand-new node may only register itself, from its own public IP.
+
+    POST /api/nodes needs no login (agents call it), so without this check anyone
+    could register arbitrary addresses (other servers, 127.0.0.1, ...) and the
+    panel would start polling and orphan-reconciling them. Heartbeats of nodes
+    that already exist are not affected. Set NODE_REGISTRATION_ANY_IP=1 to
+    restore the old behaviour (e.g. nodes behind NAT or a panel behind a proxy).
+    """
+    if os.environ.get("NODE_REGISTRATION_ANY_IP", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    try:
+        ip = ipaddress.ip_address((claimed_ip or "").strip())
+    except ValueError:
+        return False
+    if not ip.is_global:
+        return False
+    return (client_ip or "").strip() == str(ip)
 
 from app.database import get_db
 from app.models import Node, Settings, RevokedNode, Tunnel
@@ -45,7 +66,7 @@ class NodeResponse(BaseModel):
 
 
 @router.post("", response_model=NodeResponse)
-async def create_node(node: NodeCreate, db: AsyncSession = Depends(get_db)):
+async def create_node(node: NodeCreate, request: Request, db: AsyncSession = Depends(get_db)):
     """Register a new node"""
     import hashlib
     
@@ -160,6 +181,16 @@ async def create_node(node: NodeCreate, db: AsyncSession = Depends(get_db)):
             metadata=response_metadata
         )
     
+    client_ip = request.client.host if request.client else ""
+    if not _new_registration_allowed(node.ip_address, client_ip):
+        logger.warning(
+            f"Rejected new node registration '{node.name}' claiming {node.ip_address} from {client_ip}"
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="New nodes must register from their own public IP address.",
+        )
+
     db_node = Node(
         name=node.name,
         fingerprint=fingerprint,

@@ -93,7 +93,10 @@ async def lifespan(app: FastAPI):
     
     await _restore_forwards()
     
-    await _restore_node_tunnels()
+    if _consume_skip_restore_once():
+        logger.warning("Startup tunnel re-apply skipped once (flag file); nodes keep their running tunnels.")
+    else:
+        await _restore_node_tunnels()
     
     reset_task = asyncio.create_task(_auto_reset_scheduler(app))
     app.state.reset_task = reset_task
@@ -305,6 +308,22 @@ async def _restore_frp_servers():
                     )
     except Exception as exc:
         logger.error("Error restoring FRP servers: %s", exc)
+
+
+def _consume_skip_restore_once() -> bool:
+    """True (and remove the flag) if data/.skip_startup_restore_once exists.
+
+    Lets an admin restart the panel without re-applying (= briefly restarting)
+    every tunnel on the nodes. The flag only affects the next start.
+    """
+    flag = Path("data/.skip_startup_restore_once")
+    try:
+        if flag.exists():
+            flag.unlink()
+            return True
+    except Exception as e:
+        logger.warning(f"Could not read skip-restore flag: {e}")
+    return False
 
 
 async def _restore_node_tunnels():

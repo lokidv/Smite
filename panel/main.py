@@ -931,7 +931,13 @@ if static_path.exists() and (static_path / "index.html").exists():
         if full_path.startswith("api/") or full_path.startswith("docs") or full_path.startswith("redoc") or full_path.startswith("openapi.json"):
             raise HTTPException(status_code=404)
         
-        file_path = static_path / full_path
+        # Never serve anything outside the static directory: without this check
+        # GET /../../../../opt/smite/.env returned the panel .env (SECRET_KEY).
+        try:
+            file_path = (static_path / full_path).resolve()
+            file_path.relative_to(static_path.resolve())
+        except (ValueError, OSError, RuntimeError):
+            raise HTTPException(status_code=404)
         if file_path.exists() and file_path.is_file():
             return FileResponse(file_path)
         

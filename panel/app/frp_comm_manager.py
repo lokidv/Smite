@@ -79,7 +79,10 @@ class FrpCommManager:
             self.port = port
             self.token = token
             
+            # Node-API proxies are only used by the panel itself via 127.0.0.1; never
+            # expose them on the public interface (that let anyone reach every node agent).
             config_content = f"""bindPort: {port}
+proxyBindAddr: "127.0.0.1"
 """
             if token:
                 config_content += f"""auth:

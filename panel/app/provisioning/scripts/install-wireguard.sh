@@ -36,6 +36,14 @@ git clone --depth 1 "$WG_REPO" "$WG_DIR"
 cd "$WG_DIR"
 chmod +x install.sh wvpn/install.sh 2>/dev/null || true
 
+# A server where an older run of this installer leaked `umask 077` still has a
+# 0600 NodeSource keyring/list, which apt's _apt user cannot read (NO_PUBKEY), so
+# every apt-get update fails. Make them readable, and install with a normal umask.
+for f in /etc/apt/keyrings/nodesource.gpg /etc/apt/sources.list.d/nodesource.list; do
+    if [[ -f "$f" ]]; then chmod 644 "$f"; fi
+done
+umask 022
+
 echo "Running WireGuard installer (this can take a few minutes)..."
 bash install.sh
 

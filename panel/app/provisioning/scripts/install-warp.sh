@@ -109,6 +109,8 @@ fi
 
 if [[ "$PROXY_ENABLED" == "true" ]]; then
     echo "Writing upstream-proxy config to ${PROXY_ENV} ..."
+    # umask only for this file (a subshell), never for the rest of the install.
+    (
     umask 077
     {
         echo "PROXY_IP=${EFF_PROXY_IP}"
@@ -119,8 +121,17 @@ if [[ "$PROXY_ENABLED" == "true" ]]; then
         echo "WG_NIC=wg0"
         echo "REDSOCKS_LOCAL_PORT=12345"
     } > "$PROXY_ENV"
+    )
     chmod 600 "$PROXY_ENV"
 fi
+
+# A server where an older run of this installer leaked `umask 077` still has a
+# 0600 NodeSource keyring/list, which apt's _apt user cannot read (NO_PUBKEY), so
+# every apt-get update fails. Make them readable, and install with a normal umask.
+for f in /etc/apt/keyrings/nodesource.gpg /etc/apt/sources.list.d/nodesource.list; do
+    if [[ -f "$f" ]]; then chmod 644 "$f"; fi
+done
+umask 022
 
 echo "Running WARP installer (this can take a few minutes)..."
 bash install.sh

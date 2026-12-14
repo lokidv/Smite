@@ -39,6 +39,10 @@ async def scenario(label, status, age_seconds):
             # both nodes already RUN the tunnel that is still being provisioned
             return {"reachable": True, "running": ["tun-x"], "tunnels": {}}
 
+        async def _get_node_address(self, node):
+            # every node answers on its own address (the FRP mix-up guard stays out of this test)
+            return (f"http://{node.id}.test:8888", False)
+
         async def send_to_node(self, node_id, endpoint, data, timeout=None):
             calls.append((node_id, endpoint))
             return {"status": "success"}

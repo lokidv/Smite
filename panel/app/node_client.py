@@ -77,24 +77,23 @@ class NodeClient:
         Returns: (address, using_frp)
         """
         frp_settings = await self._get_frp_settings()
-        
+
         if frp_settings and frp_settings.get("enabled"):
-            frp_remote_port = node.node_metadata.get("frp_remote_port") if node.node_metadata else None
-            if frp_remote_port:
-                # Verify FRP server is running before using FRP
-                from app.frp_comm_manager import frp_comm_manager
-                if not frp_comm_manager.is_running():
-                    logger.warning(f"[HTTP] FRP enabled but FRP server not running, falling back to HTTP for node {node.id}")
-                    # Fall through to HTTP
-                else:
-                    # Use FRP - the server is running, tunnel should be available
-                    # Note: If connection fails, retry logic will handle it
-                    logger.info(f"[FRP] Using FRP tunnel to communicate with node {node.id} (remote_port={frp_remote_port})")
-                    return (f"http://127.0.0.1:{frp_remote_port}", True)
+            # Use FRP only when frps itself reports THIS node's proxy online, and on
+            # the port frps reports. The port a node announces is not trusted: nodes
+            # derive it from a hash of their id, two can collide, and the loser still
+            # reported it - its calls then reached the other node and the health
+            # monitor removed that node's tunnels as "mis-routed".
+            from app.frp_comm_manager import frp_comm_manager, node_proxy_name
+            if not frp_comm_manager.is_running():
+                logger.warning(f"[HTTP] FRP enabled but FRP server not running, falling back to HTTP for node {node.id}")
             else:
-                # FRP is enabled but node hasn't reported its remote port yet (during initial setup)
-                logger.warning(f"[HTTP] FRP enabled but node {node.id} has no frp_remote_port yet, temporarily using HTTP")
-                logger.warning(f"[HTTP] This should only happen during node registration. After FRP setup, all communication will use FRP.")
+                proxies = await frp_comm_manager.online_proxies()
+                port = (proxies or {}).get(node_proxy_name(node.id))
+                if port:
+                    logger.debug(f"[FRP] node {node.id} via its own FRP proxy on 127.0.0.1:{port}")
+                    return (f"http://127.0.0.1:{port}", True)
+                logger.debug(f"[HTTP] no confirmed FRP proxy for node {node.id}, using direct HTTP")
         
         # FRP is not enabled or not available - use HTTP
         node_address = node.node_metadata.get("api_address", f"http://localhost:8888") if node.node_metadata else f"http://localhost:8888"

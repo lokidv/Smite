@@ -205,6 +205,22 @@ class HealthMonitor:
                 node_health[n.id] = res
         node_reachable = {nid: bool(h.get("reachable")) for nid, h in node_health.items()}
 
+        # Two nodes answering on one address means calls meant for one reach the other
+        # (e.g. colliding FRP ports): never remove or re-apply tunnels on such nodes.
+        addr_of: Dict[str, str] = {}
+        for n in nodes:
+            try:
+                addr_of[n.id] = (await client._get_node_address(n))[0].rstrip("/")
+            except Exception as e:
+                logger.warning(f"[health] cannot resolve the address of node {n.id}: {e}")
+        uses: Dict[str, int] = {}
+        for a in addr_of.values():
+            uses[a] = uses.get(a, 0) + 1
+        ambiguous = {nid for nid, a in addr_of.items() if uses[a] > 1}
+        if ambiguous:
+            logger.warning("[health] nodes sharing one address, no removals/heals for: "
+                           + ", ".join(sorted(nodes_by_id[x].name for x in ambiguous if x in nodes_by_id)))
+
         current_problem_keys: Set[tuple] = set()
         summary = {"checked": len(tunnels), "removed": 0, "healed": 0, "conflicts": 0,
                    "offline_nodes": sum(1 for v in node_reachable.values() if not v)}
@@ -216,6 +232,8 @@ class HealthMonitor:
             for n in nodes:
                 h = node_health.get(n.id, {})
                 if not h.get("reachable"):
+                    continue
+                if n.id in ambiguous:
                     continue
                 running = set(h.get("running") or [])
                 desired = self._desired_tids_for_node(n.id, tunnels + provisioning)
@@ -303,6 +321,7 @@ class HealthMonitor:
                     can_heal = (
                         auto_heal
                         and t.id not in young_ids
+                        and not (set(self._required_ends(t)) & ambiguous)
                         and health in ("disconnected", "stopped")
                         and self._bad_counts[t.id] >= threshold
                         and (now - self._last_heal.get(t.id, 0)) >= cooldown

@@ -43,6 +43,23 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+_FRP_CLASH_WARNED: set = set()
+
+
+async def _frp_port_collides(db: AsyncSession, node_id: str) -> bool:
+    """True when another node's agent would ask frps for the same remote port.
+
+    frps gives the port to whichever node connects first; the other one must stay
+    on direct HTTP or the panel can end up talking to the wrong node."""
+    from app.frp_comm_manager import node_frp_port
+    mine = node_frp_port(node_id)
+    res = await db.execute(select(Node.id))
+    clash = [nid for (nid,) in res.all() if nid != node_id and node_frp_port(nid) == mine]
+    if clash and node_id not in _FRP_CLASH_WARNED:
+        _FRP_CLASH_WARNED.add(node_id)
+        logger.warning(f"[FRP] node {node_id}: FRP port {mine} collides with node(s) {clash}; keeping it on direct HTTP")
+    return bool(clash)
+
 
 class NodeCreate(BaseModel):
     name: str
@@ -152,7 +169,8 @@ async def create_node(node: NodeCreate, request: Request, db: AsyncSession = Dep
         # Only foreign nodes use the FRP reverse channel. Iran/domestic nodes are
         # reachable directly, and (when co-located with the panel) starting FRP for
         # them is unnecessary. Restricting to foreign avoids touching working nodes.
-        if frp_setting and frp_setting.value and frp_setting.value.get("enabled") and existing_role == "foreign":
+        if (frp_setting and frp_setting.value and frp_setting.value.get("enabled") and existing_role == "foreign"
+                and not await _frp_port_collides(db, existing.id)):
             panel_host = node.metadata.get("panel_address", "").split(":")[0] if node.metadata else ""
             if not panel_host or panel_host == "panel.example.com":
                 import socket
@@ -206,7 +224,8 @@ async def create_node(node: NodeCreate, request: Request, db: AsyncSession = Dep
     result = await db.execute(select(Settings).where(Settings.key == "frp"))
     frp_setting = result.scalar_one_or_none()
     # Only foreign nodes use the FRP reverse channel (see note in the existing-node branch).
-    if frp_setting and frp_setting.value and frp_setting.value.get("enabled") and incoming_role == "foreign":
+    if (frp_setting and frp_setting.value and frp_setting.value.get("enabled") and incoming_role == "foreign"
+            and not await _frp_port_collides(db, db_node.id)):
         panel_host = node.metadata.get("panel_address", "").split(":")[0] if node.metadata else ""
         if not panel_host or panel_host == "panel.example.com":
             import socket

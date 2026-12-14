@@ -1,5 +1,8 @@
 """FRP communication manager for panel-node communication"""
+import hashlib
 import os
+import secrets
+import socket
 import subprocess
 import time
 import logging
@@ -7,7 +10,29 @@ from pathlib import Path
 from typing import Dict, Optional
 import asyncio
 
+import httpx
+
 logger = logging.getLogger(__name__)
+
+
+def node_proxy_name(node_id: str) -> str:
+    """Name a node agent gives its FRP proxy (node/app/frp_comm_client.py)."""
+    return "node_" + node_id.replace("-", "")[:12]
+
+
+def node_frp_port(node_id: str) -> int:
+    """Remote port a node agent asks frps for (node/app/frp_comm_client.py): a hash, so
+    two nodes can collide; frps then refuses the second one."""
+    return 10000 + int(hashlib.md5(node_id.encode()).hexdigest()[:8], 16) % 10000
+
+
+def _free_local_port() -> int:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
 
 
 class FrpCommManager:
@@ -43,6 +68,12 @@ class FrpCommManager:
         self.enabled = False
         self.port = 7000
         self.token: Optional[str] = None
+        # Local-only frps admin API: the authoritative list of which proxy holds which port.
+        self.admin_port: Optional[int] = None
+        self._admin_user = "smite"
+        self._admin_pass: Optional[str] = None
+        self._proxy_cache = (0.0, None)
+        self._proxy_lock: Optional[asyncio.Lock] = None
     
     def _resolve_binary_path(self) -> Path:
         """Resolve frps binary path"""
@@ -88,6 +119,15 @@ proxyBindAddr: "127.0.0.1"
                 config_content += f"""auth:
   method: token
   token: "{token}"
+"""
+            self.admin_port = int(os.environ.get("FRP_COMM_ADMIN_PORT") or _free_local_port())
+            self._admin_pass = secrets.token_urlsafe(24)
+            self._proxy_cache = (0.0, None)
+            config_content += f"""webServer:
+  addr: "127.0.0.1"
+  port: {self.admin_port}
+  user: "{self._admin_user}"
+  password: "{self._admin_pass}"
 """
             
             with open(self.config_file, 'w') as f:
@@ -160,6 +200,41 @@ proxyBindAddr: "127.0.0.1"
             return False
         return self.process.poll() is None
     
+    async def online_proxies(self, max_age: float = 5.0) -> Optional[Dict[str, int]]:
+        """{proxy name: remote port} for every tcp proxy frps reports online.
+
+        None when frps (or its admin API) cannot be asked: callers must then not use FRP."""
+        if not self.is_running() or not self._admin_pass or not self.admin_port:
+            return None
+        if self._proxy_lock is None:
+            self._proxy_lock = asyncio.Lock()
+        async with self._proxy_lock:
+            ts, cached = self._proxy_cache
+            if cached is not None and time.monotonic() - ts < max_age:
+                return cached
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as cl:
+                    r = await cl.get(f"http://127.0.0.1:{self.admin_port}/api/proxy/tcp",
+                                     auth=(self._admin_user, self._admin_pass))
+                    r.raise_for_status()
+                    data = r.json()
+            except Exception as e:
+                logger.warning(f"[FRP] cannot read the proxy list from frps: {e}")
+                # Remember the failure briefly (empty = nobody confirmed -> direct HTTP)
+                # so a stuck admin API is not retried by every concurrent caller.
+                self._proxy_cache = (time.monotonic(), {})
+                return None
+            online: Dict[str, int] = {}
+            for p in data.get("proxies") or []:
+                if str(p.get("status", "")).lower() != "online":
+                    continue
+                conf = p.get("conf") or {}
+                port = conf.get("remotePort") or conf.get("remote_port")
+                if p.get("name") and port:
+                    online[str(p["name"])] = int(port)
+            self._proxy_cache = (time.monotonic(), online)
+            return online
+
     def get_config(self) -> Dict[str, any]:
         """Get current configuration"""
         return {

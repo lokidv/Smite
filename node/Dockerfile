@@ -203,18 +203,23 @@ RUN set -eux; \
     /usr/local/bin/hysteria version > /dev/null 2>&1 || true
 
 # Stage 3g: Install tuic (second QUIC carrier, cached layer)
+# Upstream (Itsusinn/tuic) deleted the v1.8.6 release assets when it moved to v2 (Nov 2026)
+# and v2 is not a drop-in replacement: take the exact v1.8.6 binaries from our own v0.9.23
+# offline bundle for this arch.
 FROM base AS tuic-bin
 ARG TUIC_VERSION=1.8.6
+ARG TUIC_FROM_RELEASE=v0.9.23
 RUN set -eux; \
-    ARCH="$(uname -m)"; \
-    case "$ARCH" in \
-        x86_64|amd64) TUIC_SERVER_ASSET="tuic-server-x86_64-linux"; TUIC_CLIENT_ASSET="tuic-client-x86_64-linux" ;; \
-        aarch64|arm64) TUIC_SERVER_ASSET="tuic-server-aarch64-linux"; TUIC_CLIENT_ASSET="tuic-client-aarch64-linux" ;; \
-        *) TUIC_SERVER_ASSET="tuic-server-x86_64-linux"; TUIC_CLIENT_ASSET="tuic-client-x86_64-linux" ;; \
+    case "$(uname -m)" in \
+        x86_64|amd64) BARCH=amd64 ;; \
+        aarch64|arm64) BARCH=arm64 ;; \
+        *) BARCH=amd64 ;; \
     esac; \
-    curl -fsSL "https://github.com/Itsusinn/tuic/releases/download/v${TUIC_VERSION}/${TUIC_SERVER_ASSET}" -o /usr/local/bin/tuic-server; \
-    curl -fsSL "https://github.com/Itsusinn/tuic/releases/download/v${TUIC_VERSION}/${TUIC_CLIENT_ASSET}" -o /usr/local/bin/tuic-client; \
-    chmod 0755 /usr/local/bin/tuic-server /usr/local/bin/tuic-client; \
+    curl -fsSL "https://github.com/lokidv/Smite/releases/download/${TUIC_FROM_RELEASE}/smite-offline-${BARCH}-ubuntu22.04-py310.tar.gz" -o /tmp/smite-offline.tar.gz; \
+    tar -xzf /tmp/smite-offline.tar.gz -C /tmp "smite-offline-${BARCH}/bin/tuic-server" "smite-offline-${BARCH}/bin/tuic-client"; \
+    install -m 0755 "/tmp/smite-offline-${BARCH}/bin/tuic-server" /usr/local/bin/tuic-server; \
+    install -m 0755 "/tmp/smite-offline-${BARCH}/bin/tuic-client" /usr/local/bin/tuic-client; \
+    rm -rf /tmp/smite-offline.tar.gz "/tmp/smite-offline-${BARCH}"; \
     /usr/local/bin/tuic-server --version > /dev/null 2>&1 || true; \
     /usr/local/bin/tuic-client --version > /dev/null 2>&1 || true
 

@@ -262,12 +262,18 @@ dl "https://github.com/apernet/hysteria/releases/download/app/v${HYSTERIA_VERSIO
 install -m 0755 "$DL/hysteria" "$STAGE/bin/hysteria"
 progress "hysteria ${HYSTERIA_VERSION}"
 
-# tuic / second QUIC carrier core (Itsusinn/tuic, separate server + client binaries)
-dl "https://github.com/Itsusinn/tuic/releases/download/v${TUIC_VERSION}/${TUIC_SERVER_ASSET}" "$DL/tuic-server"
-dl "https://github.com/Itsusinn/tuic/releases/download/v${TUIC_VERSION}/${TUIC_CLIENT_ASSET}" "$DL/tuic-client"
-install -m 0755 "$DL/tuic-server" "$STAGE/bin/tuic-server"
-install -m 0755 "$DL/tuic-client" "$STAGE/bin/tuic-client"
-progress "tuic ${TUIC_VERSION}"
+# tuic / second QUIC carrier core (separate server + client binaries).
+# Upstream (Itsusinn/tuic) deleted the v1.8.6 release assets when it moved to v2
+# (Nov 2026) and v2 is not a drop-in replacement, so take the exact v1.8.6 binaries
+# from our own v0.9.23 offline bundle for this arch (same binaries for every label).
+TUIC_FROM_BUNDLE="https://github.com/lokidv/Smite/releases/download/v0.9.23/smite-offline-${ARCH}-ubuntu22.04-py310.tar.gz"
+dl "$TUIC_FROM_BUNDLE" "$DL/tuic-src.tar.gz"
+mkdir -p "$DL/tuic-src"
+tar -xzf "$DL/tuic-src.tar.gz" -C "$DL/tuic-src" "smite-offline-${ARCH}/bin/tuic-server" "smite-offline-${ARCH}/bin/tuic-client"
+install -m 0755 "$DL/tuic-src/smite-offline-${ARCH}/bin/tuic-server" "$STAGE/bin/tuic-server"
+install -m 0755 "$DL/tuic-src/smite-offline-${ARCH}/bin/tuic-client" "$STAGE/bin/tuic-client"
+rm -rf "$DL/tuic-src" "$DL/tuic-src.tar.gz"
+progress "tuic ${TUIC_VERSION} (from the v0.9.23 bundle)"
 
 # usque / Cloudflare WARP-MASQUE client (Diniboy1123/usque, zip with a single binary)
 dl "https://github.com/Diniboy1123/usque/releases/download/v${USQUE_VERSION}/${USQUE_ASSET}" "$DL/usque.zip"

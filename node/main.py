@@ -13,6 +13,7 @@ from app.config import settings
 from app.routers import agent
 from app.panel_client import PanelClient
 from app.core_adapters import AdapterManager
+from app.log_guard import LogJanitor
 
 logging.basicConfig(
     level=logging.INFO,
